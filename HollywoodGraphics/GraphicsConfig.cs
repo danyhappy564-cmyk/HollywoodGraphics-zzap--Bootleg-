@@ -1,8 +1,6 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using BepInEx.Configuration;
-using Comfort.Common;
-using UnityEngine;
 
 namespace HollywoodGraphics;
 
@@ -41,10 +39,6 @@ public sealed class BloomConfig
     public readonly ConfigEntry<float> AnamorphicScale;
     public readonly ConfigEntry<int> AnamorphicBlurPass;
 
-    public readonly ConfigEntry<bool> UseStarFlare;
-    public readonly ConfigEntry<float> StarFlareIntensity;
-    public readonly ConfigEntry<float> StarScale;
-    public readonly ConfigEntry<int> StarBlurPass;
     public readonly ConfigEntry<string> LensDust;
 
     public BloomConfig(ConfigFile config)
@@ -154,44 +148,16 @@ public sealed class BloomConfig
             new ConfigurationManagerAttributes { Order = 80, IsAdvanced = true }
         ));
         AnamorphicBlurPass.SettingChanged += OnConfigChanged;
-
-        UseStarFlare = config.Bind(bloomSection, "Use Star Flare", true, new ConfigDescription(
-            "Enables star-shaped lens flare effects.",
-            null,
-            new ConfigurationManagerAttributes { Order = 79 }
-        ));
-        UseStarFlare.SettingChanged += OnConfigChanged;
-
-        StarFlareIntensity = config.Bind(bloomSection, "Star Flare Intensity", 1.5f, new ConfigDescription(
-            "Controls the intensity of star flares.",
-            new AcceptableValueRange<float>(0f, 5f),
-            new ConfigurationManagerAttributes { Order = 78 }
-        ));
-        StarFlareIntensity.SettingChanged += OnConfigChanged;
-
-        StarScale = config.Bind(bloomSection, "Star Flare Size", 3f, new ConfigDescription(
-            "Scaling factor for star flares.",
-            new AcceptableValueRange<float>(0f, 20f),
-            new ConfigurationManagerAttributes { Order = 77 }
-        ));
-        StarScale.SettingChanged += OnConfigChanged;
-
-        StarBlurPass = config.Bind(bloomSection, "Star Flare Blur Passes", 2, new ConfigDescription(
-            "Number of blur passes for star flares.",
-            new AcceptableValueRange<int>(1, 5),
-            new ConfigurationManagerAttributes { Order = 76, IsAdvanced = true }
-        ));
-        StarBlurPass.SettingChanged += OnConfigChanged;
     }
 
     private static void OnConfigChanged(object o, EventArgs e)
     {
-        Singleton<GraphicsController>.Instance?.UpdateBloomSettings();
+        GraphicsController.UpdateBloomSettings();
     }
 
     private static void OnLensDustChanged(object o, EventArgs e)
     {
-        Singleton<GraphicsController>.Instance?.UpdateLensDust();
+        GraphicsController.UpdateLensDust();
     }
 }
 
@@ -216,7 +182,6 @@ public class GraphicsConfig
 
     public readonly ConfigEntry<bool> MotionBlurEnabled;
     public readonly ConfigEntry<float> MotionBlurShutterAngle;
-    public readonly ConfigEntry<int> MotionBlurSampleCount;
 
     public readonly BloomConfig Bloom;
 
@@ -227,8 +192,9 @@ public class GraphicsConfig
         { "Customs", ["bigmap"] },
         { "FactoryDay", ["factory4_day"] },
         { "FactoryNight", ["factory4_night"] },
+        { "Icebreaker", ["icebreaker"] },
         { "Interchange", ["interchange"] },
-        { "Laboratory", ["laboratory"] },
+        { "Laboratory", ["laboratory", "laboratory_dark"] },
         { "Labyrinth", ["labyrinth"] },
         { "Lighthouse", ["lighthouse"] },
         { "Reserve", ["rezervbase"] },
@@ -238,6 +204,9 @@ public class GraphicsConfig
         { "Woods", ["woods"] },
         { "Default", ["default"] }
     };
+
+    /// <summary>The raid has a sky with a sun that sets.</summary>
+    public bool OutdoorMap { get; private set; }
 
     public GraphicsConfig(ConfigFile config)
     {
@@ -323,24 +292,16 @@ public class GraphicsConfig
             null,
             new ConfigurationManagerAttributes { Order = 7 }
         ));
-        MotionBlurEnabled.SettingChanged += OnMotionBlurSettingsChanged;
         MotionBlurShutterAngle = config.Bind("04. General", "Motion Blur Intensity", 270f, new ConfigDescription(
             "Adjusts the amount of motion blur (ie shutter angle).",
             new AcceptableValueRange<float>(1f, 360f),
             new ConfigurationManagerAttributes { Order = 6 }
         ));
-        MotionBlurShutterAngle.SettingChanged += OnMotionBlurSettingsChanged;
-        MotionBlurSampleCount = config.Bind("04. General", "Motion Blur Quality", 10, new ConfigDescription(
-            "Adjusts the quality of motion blur (ie sample count).",
-            new AcceptableValueRange<int>(4, 32),
-            new ConfigurationManagerAttributes { Order = 5 }
-        ));
-        MotionBlurSampleCount.SettingChanged += OnMotionBlurSettingsChanged;
-        
         AddMapConfig(config, "Default", browsable: false);
         AddMapConfig(config, "Customs", true, 2.5f);
         AddMapConfig(config, "FactoryDay");
         AddMapConfig(config, "FactoryNight");
+        AddMapConfig(config, "Icebreaker");
         AddMapConfig(config, "Interchange", true,  2.5f);
         AddMapConfig(config, "Laboratory");
         AddMapConfig(config, "Labyrinth");
@@ -356,17 +317,10 @@ public class GraphicsConfig
 
     public void SetCurrentMap(string map)
     {
-        Plugin.Log.LogInfo($"Setting configuration to map {map}");
-        
-        Current.BloomMultiplier.SettingChanged -= OnMapSettingsChanged;
-
         if (!_mapConfigs.TryGetValue(map, out Current))
-        {
-            Plugin.Log.LogInfo($"Map {map} not found in GraphicsConfig using default settings");
             Current = _mapConfigs["default"];
-        }
-        
-        Current.BloomMultiplier.SettingChanged += OnMapSettingsChanged;
+        OutdoorMap = Current.Name is not ("Default" or "FactoryDay" or "FactoryNight" or "Laboratory" or "Labyrinth");
+        Plugin.Debug($"Map {map}, settings {Current.Name}");
     }
 
     public void SetMapLodConfig(string map, bool lodEnabled = true, float detailDistance = 2.5f, float detailDensityScaling = 1f)
@@ -413,6 +367,11 @@ public class GraphicsConfig
             ))
         );
 
+        overrides.LodEnabled.SettingChanged += OnMapSettingsChanged;
+        overrides.DetailDistance.SettingChanged += OnMapSettingsChanged;
+        overrides.DetailDensity.SettingChanged += OnMapSettingsChanged;
+        overrides.BloomMultiplier.SettingChanged += OnMapSettingsChanged;
+
         foreach (var name in _mapNames[map])
         {
             _mapConfigs[name] = overrides;
@@ -421,16 +380,12 @@ public class GraphicsConfig
     
     private static void OnMapSettingsChanged(object o, EventArgs e)
     {
-        Singleton<GraphicsController>.Instance?.UpdateMapSettings();
+        GraphicsController.UpdateBloomSettings();
+        GraphicsController.UpdateTerrainDetails();
     }
 
     private static void OnAmbientOcclusionSettingsChanged(object o, EventArgs e)
     {
-        Singleton<GraphicsController>.Instance?.UpdateAmbientOcclusionSettings();
-    }
-    
-    private static void OnMotionBlurSettingsChanged(object o, EventArgs e)
-    {
-        Singleton<GraphicsController>.Instance?.UpdateMotionBlurSettings();
+        GraphicsController.UpdateAmbientOcclusionSettings();
     }
 }

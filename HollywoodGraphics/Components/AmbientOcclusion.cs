@@ -1,133 +1,119 @@
-﻿using EFT.CameraControl;
-using UnityEngine;
+using RenderStackStructure.HbaoStructure;
+using RenderStackStructure.ImageEffects.NightVisionStructure;
 
 namespace HollywoodGraphics.Components;
 
-public class AmbientOcclusion
+public sealed class AmbientOcclusion
 {
-    private readonly Camera _camera;
-    private readonly HBAO _hbao;
-    private readonly HBAO_Core.AOSettings _defaultAOSettings;
-    private readonly HBAO_Core.ColorBleedingSettings _defaultColorBleedingSettings;
+    private readonly HbaoFeature _feature;
+    private readonly HbaoRenderer _renderer;
+    private readonly NightVision _nightVision;
+    private readonly AOSettings _defaultAOSettings;
+    private readonly ColorBleedingSettings _defaultColorBleeding;
 
-    // (field report: night vision reads darker than it should) image effects run in
-    // component order, and HBAO sits ahead of NightVision on the camera - so ambient
-    // occlusion darkens crevices/shadows in the frame BEFORE night vision amplifies
-    // it, leaving the goggles with less to work with than intended. no safe runtime
-    // API exists to reorder components (that's editor-only, and would touch every
-    // other effect after HBAO too), so instead: suppress AO outright while NVG is
-    // actually on, and hand it straight back the moment it's off.
-    //
-    // NightVision.enabled is NOT the right signal - confirmed by two field reports
-    // (2026-09) where it fired on toggle-ON but never on toggle-OFF, leaving HBAO
-    // suppressed for the rest of the raid after one NVG use. A bool-field reflection
-    // dump (logging every field that actually flips when the player hits the NVG
-    // toggle key) identified the real one: the private field _on tracks whether the
-    // goggles are actively switched on right now, not just equipped.
-    private BSG.CameraEffects.NightVision _nightVision;
-    private bool _nightVisionSearched;
-    private bool _suppressedForNvg;
+    private Settings _quality;
+    private bool _defaultBleedingEnabled;
+    private bool _overridden;
 
-    public AmbientOcclusion()
+    public AmbientOcclusion(HbaoFeature feature, HbaoRenderer renderer, NightVision nightVision)
     {
-        var camera = CameraManager.Instance?.Camera;
-
-        if (camera == null)
-        {
-            Plugin.Log.LogError("AmbientOcclusion: No camera found!");
-            return;
-        }
-
-        _camera = camera;
-        _hbao = camera.GetComponent<HBAO>();
-
-        // same class of bug as Bloom's missing check: a camera without a
-        // pre-configured HBAO (ours doesn't ship one) leaves this null, and every
-        // line below unconditionally dereferences it.
-        if (_hbao == null)
-        {
-            Plugin.Log.LogError("AmbientOcclusion: No HBAO component on the camera!");
-            return;
-        }
-
-        _defaultAOSettings = _hbao.aoSettings;
-        _defaultColorBleedingSettings = _hbao.colorBleedingSettings;
-
+        _feature = feature;
+        _renderer = renderer;
+        _nightVision = nightVision;
+        _defaultAOSettings = feature.Profile.m_AOSettings;
+        _defaultColorBleeding = feature.Profile.m_ColorBleedingSettings;
         UpdateSettings();
     }
 
+    /// <summary>The parts that live in the shared profile. Strength and radius go into the per-frame value, see <see cref="Apply"/>.</summary>
     public void UpdateSettings()
     {
-        if (_hbao == null) return;
-        if (Plugin.GraphicsConfig.AOEnabled.Value)
+        var config = Plugin.GraphicsConfig;
+        if (!config.AOEnabled.Value)
         {
-            var settings = _hbao.aoSettings;
-            settings.intensity = Plugin.GraphicsConfig.AOIntensity.Value;
-            settings.radius = Plugin.GraphicsConfig.AORadius.Value;
-            settings.bias = Plugin.GraphicsConfig.AOBias.Value;
-            settings.useMultiBounce = Plugin.GraphicsConfig.AOMultiBounceEnabled.Value;
-            settings.multiBounceInfluence = Plugin.GraphicsConfig.AOMultiBounceInfluence.Value;
-            _hbao.aoSettings = settings;
+            Restore();
+            return;
+        }
 
-            var colorbleedSettings = _hbao.colorBleedingSettings;
-            colorbleedSettings.enabled = Plugin.GraphicsConfig.AOColorBleedEnabled.Value;
-            colorbleedSettings.saturation = Plugin.GraphicsConfig.AOColorBleedSaturation.Value;
-            colorbleedSettings.albedoMultiplier = Plugin.GraphicsConfig.AOColorBleedAlbedoMul.Value;
-            _hbao.colorBleedingSettings = colorbleedSettings;
-        }
-        else
-        {
-            _hbao.aoSettings = _defaultAOSettings;
-            _hbao.colorBleedingSettings = _defaultColorBleedingSettings;
-        }
+        var ao = _defaultAOSettings;
+        ao.bias = config.AOBias.Value;
+        ao.useMultiBounce = config.AOMultiBounceEnabled.Value;
+        ao.multiBounceInfluence = config.AOMultiBounceInfluence.Value;
+        _feature.Profile.m_AOSettings = ao;
+
+        var bleeding = _defaultColorBleeding;
+        bleeding.saturation = config.AOColorBleedSaturation.Value;
+        bleeding.albedoMultiplier = config.AOColorBleedAlbedoMul.Value;
+        _feature.Profile.m_ColorBleedingSettings = bleeding;
+
+        _overridden = true;
+        FollowQuality();
     }
 
-    // called every frame from GraphicsController.Update() alongside Bloom's own
-    // Update() - cheap (one bool read, a component enabled-flag write only on an actual
-    // on/off transition).
-    public void Update()
+    /// <summary>Called each frame after the renderer applied its zones.</summary>
+    public void Apply()
     {
-        if (_hbao == null || _camera == null) return;
+        // Ambient occlusion darkens the frame before night vision amplifies it, which leaves the goggles with less to
+        // work with: switch it off while they are on.
+        var goggles = _nightVision != null && _nightVision._isEnabled;
+        if (!_overridden && !goggles)
+            return;
 
-        if (!_nightVisionSearched)
+        FollowQuality();
+        var value = _feature._value;
+        var current = value._current;
+        var enabled = !goggles && (_overridden || current.Enabled);
+        if (!_overridden)
         {
-            _nightVisionSearched = true;
-            _nightVision = _camera.GetComponent<BSG.CameraEffects.NightVision>();
-
-            if (_nightVision == null)
-            {
-                // Not the same as the field being missing, and it used to look the same
-                // in the log: nothing. Without the component there is nothing to track,
-                // so the guard is off and AO stays on, which is worth saying out loud.
-                Plugin.Log.LogWarning(
-                    "[NvgAoDiag] no NightVision component on the camera — AO/NVG guard "
-                    + "inactive, AO stays on.");
-            }
+            if (current.Enabled == enabled)
+                return;
+            current.Enabled = enabled;
+            value._current = current;
+            return;
         }
 
-        // Read directly. This was reflection because _on was private in 4.0, and the
-        // reflection is what quietly stopped working on 4.1 -- not because the field was
-        // renamed, but because it turned public, which a NonPublic-only lookup misses in
-        // a way indistinguishable from it being gone.
-        //
-        // It is public now, so there is nothing left to look up. If BSG ever takes that
-        // away it is a build error on this machine rather than a guard that silently
-        // stops guarding, which is the whole reason the 4.1 deobfuscation is worth
-        // leaning on.
-        //
-        // Still _on rather than the On property: _on is what was verified to track the
-        // key in both directions, and On has its own getter that may not.
-        var nvOn = _nightVision != null && _nightVision._on;
+        var intensity = Plugin.GraphicsConfig.AOIntensity.Value;
+        var radius = System.Math.Max(Plugin.GraphicsConfig.AORadius.Value, 0.01f);
+        if (current.Enabled == enabled && current.Intensity == intensity && current.Radius == radius)
+            return;
+        current.Enabled = enabled;
+        current.Intensity = intensity;
+        current.Radius = radius;
+        value._current = current;
+    }
 
-        if (nvOn && !_suppressedForNvg)
+    /// <summary>Color bleeding is switched per quality level, so it has to follow the game's SSAO setting.</summary>
+    private void FollowQuality()
+    {
+        var quality = _renderer?._activeSettings;
+        if (quality == null)
+            return;
+        if (!Il2.Same(quality, _quality))
         {
-            _suppressedForNvg = true;
-            _hbao.enabled = false;
+            RestoreBleeding();
+            _quality = quality;
+            _defaultBleedingEnabled = quality._colorBleedingEnabled;
         }
-        else if (!nvOn && _suppressedForNvg)
-        {
-            _suppressedForNvg = false;
-            _hbao.enabled = true;
-        }
+
+        if (_overridden)
+            quality._colorBleedingEnabled = Plugin.GraphicsConfig.AOColorBleedEnabled.Value;
+    }
+
+    private void RestoreBleeding()
+    {
+        if (_quality != null)
+            _quality._colorBleedingEnabled = _defaultBleedingEnabled;
+    }
+
+    /// <summary>The profile outlives the raid, so everything written into it goes back to the game's own values.</summary>
+    public void Restore()
+    {
+        if (!_overridden)
+            return;
+        _overridden = false;
+        RestoreBleeding();
+        _feature.Profile.m_AOSettings = _defaultAOSettings;
+        _feature.Profile.m_ColorBleedingSettings = _defaultColorBleeding;
+        GraphicsController.ResetToGame(_feature._value);
     }
 }

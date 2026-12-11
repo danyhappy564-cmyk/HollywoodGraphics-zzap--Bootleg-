@@ -1,31 +1,52 @@
-﻿using EFT.CameraControl;
-using UnityEngine.Rendering.PostProcessing;
+using System;
+using RenderStackStructure.ImageEffects.MotionBlurStructure;
 
 namespace HollywoodGraphics.Components;
 
-public static class HfxMotionBlur
+/// <summary>
+/// The game's own frame-accumulation blur, the one it uses for contusions and stims. The mod only raises it, so those
+/// effects still look the way the game wants when they are stronger.
+/// </summary>
+public sealed class HfxMotionBlur
 {
-    public static void UpdateSettings()
-    {
-        var camera = CameraManager.Instance?.Camera;
+    private readonly MotionBlur _effect;
+    private bool _applied;
 
-        if (camera == null)
+    public HfxMotionBlur(MotionBlur effect)
+    {
+        _effect = effect;
+    }
+
+    /// <summary>Called each frame after the renderer applied its zones.</summary>
+    public void Apply()
+    {
+        var value = _effect._value;
+        if (!Plugin.GraphicsConfig.MotionBlurEnabled.Value)
         {
-            Plugin.Log.LogError("HFXMotionBlur: No camera found!");
+            if (_applied)
+            {
+                _applied = false;
+                GraphicsController.ResetToGame(value);
+                _effect.OnCurrentChanged();
+            }
             return;
         }
 
-        var postProcessVolume = camera.GetComponent<PostProcessVolume>();
-        if (postProcessVolume == null) return;
+        // A shutter open for s of a frame blurs over s/2 of a frame on average; so does keeping s/(2+s) of the previous image
+        var shutter = Plugin.GraphicsConfig.MotionBlurShutterAngle.Value / 360f;
+        var wanted = shutter / (2f + shutter);
+        var game = GraphicsController.GameValue(value);
+        var amount = game.Enabled ? Math.Max(game.Amount, wanted) : wanted;
 
-        if (!postProcessVolume.profile.TryGetSettings<MotionBlur>(out var motionBlur))
-        {
-            postProcessVolume.profile.AddSettings<MotionBlur>();
-            postProcessVolume.profile.TryGetSettings(out motionBlur);
-        }
-
-        motionBlur.enabled.value = Plugin.GraphicsConfig.MotionBlurEnabled.Value;
-        motionBlur.shutterAngle.value = Plugin.GraphicsConfig.MotionBlurShutterAngle.Value;
-        motionBlur.sampleCount.value = Plugin.GraphicsConfig.MotionBlurSampleCount.Value;
+        var current = value._current;
+        if (current.Enabled && current.Amount == amount)
+            return;
+        var started = !current.Enabled;
+        current.Enabled = true;
+        current.Amount = amount;
+        value._current = current;
+        _applied = true;
+        if (started)
+            _effect.OnCurrentChanged();
     }
 }

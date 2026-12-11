@@ -361,3 +361,6 @@ MigrationBackup/
 
 # Fody - auto-generated XML schema
 FodyWeavers.xsdrelease/
+
+# Lens dust pictures (20 MB, from the original release): only in the packaged zip
+assets/bloom/

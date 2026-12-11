@@ -1,250 +1,166 @@
-﻿using System.IO;
+using System.IO;
 using System.Reflection;
-using System.Runtime.CompilerServices;
-using EFT.CameraControl;
-using EFT.Weather;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using RenderStackStructure.ImageEffects.UltimateBloomStructure;
 using UnityEngine;
-using EFT.CameraControl;
 
 namespace HollywoodGraphics.Components;
 
-public class Bloom
+/// <summary>
+/// The raid camera's Ultimate Bloom. The renderer blends map zones into the effect's current value once per frame, so the
+/// mod's values are written right after that, on top of whatever the zone asked for.
+/// </summary>
+public sealed class Bloom
 {
-    private float _sunLightFactor = 10000f;
+    private readonly BloomEffect _effect;
+    private readonly Texture2D _defaultDust;
+    private UltimateBloomSettings _wanted;
+    private float _nightFactor = -1f;
 
-    private readonly UltimateBloom _ultimateBloom;
-    private readonly WeatherController _weatherController;
-
-    // Configuration is split out of the constructor because it cannot always run in
-    // the constructor's frame. See TryConfigure.
-    private bool _configured;
-    internal bool Configured => _configured;
-    internal bool HasBloom => _ultimateBloom != null;
-
-    // A map mod can graft an UltimateBloom purely so our constructor has something to find
-    // and then disable it, because it does not want the effect rendering on its own camera
-    // (Icebreaker does exactly this). A disabled MonoBehaviour never gets its Start called,
-    // so its serialized arrays stay null forever and TryConfigure can never finish. That is
-    // a deliberate arrangement, not a fault, and should not be reported as one.
-    internal bool Parked => _ultimateBloom != null && !_ultimateBloom.enabled;
-
-    public Bloom()
+    public Bloom(BloomEffect effect)
     {
-        // Find the main camera
-        var camera = CameraManager.Instance?.Camera;
+        _effect = effect;
+        _defaultDust = effect._profile.DirtTexture;
 
-        if (camera == null)
-        {
-            Plugin.Log.LogError("Bloom: No camera found!");
-            return;
-        }
-
-        // Check if Ultimate Bloom is already on the camera
-        _ultimateBloom = camera.GetComponent<UltimateBloom>();
-
-        if (_ultimateBloom == null)
-        {
-            // Add Ultimate Bloom component to camera
-            _ultimateBloom = camera.gameObject.AddComponent<UltimateBloom>();
-            Plugin.Log.LogInfo("Bloom: Added Ultimate Bloom component to camera");
-        }
-
-        var weather = GameObject.Find("Weather");
-
-        if (weather != null)
-            _weatherController = weather.GetComponent<WeatherController>();
-
-        TryConfigure(camera.name);
-    }
-
-    // Apply the one-off setup that needs UltimateBloom's own serialized arrays, and say
-    // whether it actually happened.
-    //
-    // On a camera that already ships a fully-serialized UltimateBloom (every retail map)
-    // this succeeds on the first call from the constructor and nothing below ever runs
-    // again. On a camera that does NOT - a custom map that builds its own camera, where
-    // we AddComponent the effect ourselves - the arrays are still null in this frame,
-    // because AddComponent runs Awake but NOT Start, and Start is where UltimateBloom
-    // fills them. So there is nothing to configure yet.
-    //
-    // 2026-09-15 field log (Icebreaker) is what this is for. The three ResetIntensities
-    // calls logged their headers and returned on their own null guard, and then the very
-    // next statement - m_BloomUsages[0], which had no such guard - threw:
-    //
-    //   FIRST Exception: NullReferenceException
-    //     HollywoodGraphics.Components.Bloom..ctor ()
-    //     HollywoodGraphics.GraphicsController.Start ()
-    //
-    // That is not just bloom being lost. The throw escapes GraphicsController.Start(),
-    // so ambient occlusion, motion blur and the per-map settings never initialise
-    // either: one null array takes out the whole mod for the raid. The same raid's
-    // Lighthouse log shows the intended path for comparison ("Bloom: Ultimate Bloom
-    // effect applied to camera FPS Camera" / "Bloom initialized" / "Updated all
-    // settings"), which is exactly what the Icebreaker log is missing.
-    //
-    // So: report not-ready instead of throwing, and let GraphicsController call back on
-    // later frames until UltimateBloom has started.
-    internal bool TryConfigure(string cameraName = null)
-    {
-        if (_configured) return true;
-        if (_ultimateBloom == null) return false;
-
-        // These are assigned by value, not indexed, so they are safe whenever the
-        // component exists. Re-applying them on a retry is harmless.
-        _ultimateBloom.m_IntensityManagement = UltimateBloom.BloomIntensityManagement.FilmicCurve;
-        _ultimateBloom.m_SamplingMode = UltimateBloom.SamplingMode.HeightRelative;
-        _ultimateBloom.m_SamplingMinHeight = 384;
+        effect.m_IntensityManagement = BloomCurveMode.FilmicCurve;
+        effect.m_SamplingMode = BloomSampling.HeightRelative;
+        effect.m_SamplingMinHeight = 384;
         // Reduces flicker
-        _ultimateBloom.m_AnamorphicSmallVerticalBlur = true;
+        effect.m_AnamorphicSmallVerticalBlur = true;
 
-        // Everything from here down indexes into UltimateBloom's own arrays. Bail out
-        // as a whole rather than half-configuring: a retry re-runs all of it.
-        if (!Populated(_ultimateBloom.m_BloomIntensities) ||
-            !Populated(_ultimateBloom.m_AnamorphicBloomIntensities) ||
-            !Populated(_ultimateBloom.m_StarBloomIntensities) ||
-            !Populated(_ultimateBloom.m_BloomUsages, 2) ||
-            !Populated(_ultimateBloom.m_AnamorphicBloomUsages, 2) ||
-            !Populated(_ultimateBloom.m_StarBloomUsages))
-            return false;
-
-        Plugin.Log.LogInfo("Resetting Main Bloom intensities");
-        ResetIntensities(_ultimateBloom.m_BloomIntensities);
-        Plugin.Log.LogInfo("Resetting Anamorphic Bloom intensities");
-        ResetIntensities(_ultimateBloom.m_AnamorphicBloomIntensities);
-        Plugin.Log.LogInfo("Resetting Star Bloom intensities");
-        ResetIntensities(_ultimateBloom.m_StarBloomIntensities);
+        // The arrays and the curve belong to the shared profile, which the scope camera reads too: give this camera its own
+        effect.m_BloomIntensities = Ones(effect.m_BloomIntensities.Length);
+        effect.m_AnamorphicBloomIntensities = Ones(effect.m_AnamorphicBloomIntensities.Length);
 
         // Turn these off as they form the "blob" part of the bloom and can oversaturate things.
-        _ultimateBloom.m_BloomUsages[0] = _ultimateBloom.m_BloomUsages[1] = false;
-        _ultimateBloom.m_AnamorphicBloomUsages[0] = false;
-        _ultimateBloom.m_AnamorphicBloomUsages[1] = true;
-        _ultimateBloom.m_StarBloomUsages[0] = false;
+        var usages = Copy(effect.m_BloomUsages);
+        for (var i = 0; i < usages.Length && i < 2; i++)
+            usages[i] = false;
+        effect.m_BloomUsages = usages;
 
-        // Disable high order star blooms because they end up applying everywhere on the screen
-        for (var i = 3; i < _ultimateBloom.m_StarBloomUsages.Length; i++)
+        usages = Copy(effect.m_AnamorphicBloomUsages);
+        if (usages.Length > 0) usages[0] = false;
+        if (usages.Length > 1) usages[1] = true;
+        effect.m_AnamorphicBloomUsages = usages;
+
+        var shared = effect.m_BloomCurve;
+        effect.m_BloomCurve = new BloomCurve
         {
-            _ultimateBloom.m_StarBloomUsages[i] = false;
-        }
-
-        _configured = true;
+            m_BlackPoint = shared.m_BlackPoint,
+            m_WhitePoint = shared.m_WhitePoint
+        };
 
         UpdateSettings();
         UpdateLensDust();
-        Plugin.Log.LogInfo(
-            $"Bloom: Ultimate Bloom effect applied to camera {cameraName ?? _ultimateBloom.name}");
-        return true;
     }
 
-    private static bool Populated(float[] array, int minimumLength = 1)
+    /// <summary>Called each frame after the renderer applied its zones.</summary>
+    public void Apply()
     {
-        return array != null && array.Length >= minimumLength;
-    }
+        var night = NightFactor();
+        if (Mathf.Abs(night - _nightFactor) >= 0.05f)
+        {
+            _nightFactor = night;
+            UpdateSettings();
+        }
 
-    private static bool Populated(bool[] array, int minimumLength = 1)
-    {
-        return array != null && array.Length >= minimumLength;
-    }
-
-    [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public void Update()
-    {
-        if (_weatherController == null || _ultimateBloom == null)
+        var value = _effect.VolumeValue;
+        var current = value._current;
+        if (current.Enabled == _wanted.Enabled && current.Intensity == _wanted.Intensity &&
+            current.AnamorphicEnabled == _wanted.AnamorphicEnabled &&
+            current.AnamorphicIntensity == _wanted.AnamorphicIntensity && current.Stretch == _wanted.Stretch &&
+            current.DirtIntensity == _wanted.DirtIntensity && current.DirtLightIntensity == _wanted.DirtLightIntensity)
             return;
 
-        var nightFactor = Mathf.InverseLerp(0f, -0.1f, _weatherController.SunHeight);
-        
-        if (Mathf.Abs(nightFactor - _sunLightFactor) < 0.05f)
-            return;
-
-        var bloomConfig = Plugin.GraphicsConfig.Bloom;
-
-        var bias = 0.5f * nightFactor;
-        _ultimateBloom.m_DirtLightIntensity = bloomConfig.DirtLightIntensity.Value * Plugin.GraphicsConfig.Current.BloomMultiplier.Value + bias;
-        _ultimateBloom.m_StarFlareIntensity = bloomConfig.StarFlareIntensity.Value + bias;
-        _ultimateBloom.m_StarScale = Mathf.Max(bloomConfig.StarScale.Value - 2f * nightFactor, 0.5f);
-
-        var highlightScaling = 1f + 0.1f * nightFactor;
-        _ultimateBloom.SetFilmicCurveParameters(
-            bloomConfig.BloomMid.Value,
-            bloomConfig.BloomDark.Value,
-            bloomConfig.BloomBright.Value,
-            bloomConfig.BloomHighlight.Value * highlightScaling
-        );
-
-        _sunLightFactor = nightFactor;
+        // Threshold, tint and direction stay the game's
+        current.Enabled = _wanted.Enabled;
+        current.Intensity = _wanted.Intensity;
+        current.AnamorphicEnabled = _wanted.AnamorphicEnabled;
+        current.AnamorphicIntensity = _wanted.AnamorphicIntensity;
+        current.Stretch = _wanted.Stretch;
+        current.DirtIntensity = _wanted.DirtIntensity;
+        current.DirtLightIntensity = _wanted.DirtLightIntensity;
+        value._current = current;
     }
-    
-    public static void Destroy()
-    {
-    }
-    
+
     public void UpdateSettings()
     {
-        // Same guard AmbientOcclusion.UpdateSettings already had. This is reachable with
-        // no component at all: the constructor returns early when there is no camera, and
-        // GraphicsController's `_bloom?.` null-conditionals only cover a null Bloom, not a
-        // Bloom holding a null UltimateBloom. Config-UI handlers call in here too.
-        if (_ultimateBloom == null) return;
-
         var config = Plugin.GraphicsConfig.Bloom;
-        
-        _ultimateBloom.m_BloomIntensity = config.BloomIntensity.Value;
-        _ultimateBloom.SetFilmicCurveParameters(config.BloomMid.Value, config.BloomDark.Value, config.BloomBright.Value, config.BloomHighlight.Value);
+        var night = Mathf.Max(_nightFactor, 0f);
 
-        _ultimateBloom.m_UseLensDust = config.UseLensDust.Value;
-        _ultimateBloom.m_DustIntensity = config.DustIntensity.Value;
-        _ultimateBloom.m_DirtLightIntensity = config.DirtLightIntensity.Value * Plugin.GraphicsConfig.Current.BloomMultiplier.Value;
+        _wanted.Enabled = true;
+        _wanted.Intensity = config.BloomIntensity.Value;
+        _wanted.DirtIntensity = config.UseLensDust.Value ? config.DustIntensity.Value : 0f;
+        _wanted.DirtLightIntensity = config.UseLensDust.Value
+            ? config.DirtLightIntensity.Value * Plugin.GraphicsConfig.Current.BloomMultiplier.Value + 0.5f * night
+            : 0f;
+        _wanted.AnamorphicEnabled = config.UseAnamorphicFlare.Value;
+        _wanted.AnamorphicIntensity = config.AnamorphicFlareIntensity.Value;
+        _wanted.Stretch = config.AnamorphicScale.Value;
+        _effect.m_AnamorphicBlurPass = config.AnamorphicBlurPass.Value;
 
-        _ultimateBloom.m_UseAnamorphicFlare = config.UseAnamorphicFlare.Value;
-        _ultimateBloom.m_AnamorphicFlareIntensity = config.AnamorphicFlareIntensity.Value;
-        _ultimateBloom.m_AnamorphicScale = config.AnamorphicScale.Value;
-        _ultimateBloom.m_AnamorphicBlurPass = config.AnamorphicBlurPass.Value;
-
-        _ultimateBloom.m_UseStarFlare = config.UseStarFlare.Value;
-        _ultimateBloom.m_StarFlareIntensity = config.StarFlareIntensity.Value;
-        _ultimateBloom.m_StarScale = config.StarScale.Value;
-        _ultimateBloom.m_StarBlurPass = config.StarBlurPass.Value;
-        
-        // Force the recalculation of the sunlight factor
-        _sunLightFactor = 10000f;
+        var curve = _effect.m_BloomCurve;
+        curve.m_ToeStrength = -config.BloomDark.Value;
+        curve.m_ShoulderStrength = config.BloomBright.Value;
+        curve.m_Highlights = config.BloomHighlight.Value * (1f + 0.1f * night);
+        curve.m_CrossOverPoint = config.BloomMid.Value;
+        curve.UpdateCoefficients();
     }
 
     public void UpdateLensDust()
     {
-        if (_ultimateBloom == null) return;
+        var file = Plugin.GraphicsConfig.Bloom.LensDust.Value;
+        var folder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+        var path = string.IsNullOrEmpty(file) || folder == null ? null : Path.Combine(folder, "bloom", file);
 
-        var config = Plugin.GraphicsConfig.Bloom;
-        
-        if (config.LensDust.Value == null)
-            return;
-
-        var assemblyDirectory = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-
-        if (assemblyDirectory == null)
-            return;
-
-        var path = Path.Combine(assemblyDirectory, "bloom", config.LensDust.Value);
-
-        if (!File.Exists(path))
-            return;
-
-        var data = File.ReadAllBytes(path);
-        var tex2D = new Texture2D(1920, 1080, TextureFormat.RGBA32, true);
-
-        tex2D.LoadImage(data);
-        _ultimateBloom.m_DustTexture = tex2D;
-    }
-    
-    private static void ResetIntensities(float[] intensities)
-    {
-        // TryConfigure gates on this now, so a null here would be a caller bug rather
-        // than the normal not-started-yet case it used to absorb. Kept anyway - it is
-        // one branch, and silently doing nothing beats an NRE from a static helper.
-        if (intensities == null) return;
-        for (var i = 0; i < intensities.Length; i++)
+        if (path == null || !File.Exists(path))
         {
-            Plugin.Log.LogInfo($"Intensity: {intensities[i]}");
-            intensities[i] = 1f;
+            _effect._profile.DirtTexture = _defaultDust;
+            return;
         }
+
+        var texture = new Texture2D(2, 2, TextureFormat.RGBA32, true) { hideFlags = HideFlags.HideAndDontSave };
+        texture.LoadImage(File.ReadAllBytes(path));
+        ReleaseDust();
+        _effect._profile.DirtTexture = texture;
+    }
+
+    /// <summary>The profile outlives the raid, so the game gets its own texture back.</summary>
+    public void Restore()
+    {
+        ReleaseDust();
+        _effect._profile.DirtTexture = _defaultDust;
+    }
+
+    private void ReleaseDust()
+    {
+        var loaded = _effect._profile.DirtTexture;
+        if (loaded != null && !Il2.Same(loaded, _defaultDust))
+            Object.Destroy(loaded);
+    }
+
+    /// <summary>0 in daylight, 1 once the sun is well below the horizon. Maps without a real sky stay at 0.</summary>
+    private static float NightFactor()
+    {
+        if (!Plugin.GraphicsConfig.OutdoorMap)
+            return 0f;
+        var sky = TODSkyProvider.Instance;
+        return sky == null ? 0f : Mathf.InverseLerp(0f, -0.1f, sky.SunDirection.y);
+    }
+
+    private static Il2CppStructArray<float> Ones(int length)
+    {
+        var ones = new Il2CppStructArray<float>(length);
+        for (var i = 0; i < length; i++)
+            ones[i] = 1f;
+        return ones;
+    }
+
+    private static Il2CppStructArray<bool> Copy(Il2CppStructArray<bool> source)
+    {
+        var copy = new Il2CppStructArray<bool>(source.Length);
+        for (var i = 0; i < copy.Length; i++)
+            copy[i] = source[i];
+        return copy;
     }
 }

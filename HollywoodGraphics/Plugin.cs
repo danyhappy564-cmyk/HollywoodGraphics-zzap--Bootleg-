@@ -1,168 +1,119 @@
-﻿using System.Collections;
-using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using BepInEx;
-using BepInEx.Bootstrap;
 using BepInEx.Configuration;
 using BepInEx.Logging;
+using BepInEx.Unity.IL2CPP;
 using UnityEngine;
 
 namespace HollywoodGraphics;
 
 [BepInPlugin("com.janky.hollywoodgraphics", "Janky-HollywoodGraphics", HollywoodGraphicsVersion)]
-[SuppressMessage("ReSharper", "HeapView.ObjectAllocation.Evident")]
-[SuppressMessage("ReSharper", "MemberCanBePrivate.Global")]
-public class Plugin : BaseUnityPlugin
+[BepInDependency("com.sptushonka.core")]
+[BepInDependency(AmandsGuid, BepInDependency.DependencyFlags.SoftDependency)]
+public class Plugin : BasePlugin
 {
-    public const string MajorMinorVersion = "3.0";
+    public const string MajorMinorVersion = "4.0";
     public const string HollywoodGraphicsVersion = $"{MajorMinorVersion}.0";
-    public static ManualLogSource Log;
+    private const string AmandsGuid = "com.Amanda.Graphics";
 
+    public static new ManualLogSource Log;
     public static GraphicsConfig GraphicsConfig;
+
     private static ConfigEntry<bool> _loggingEnabled;
     private static bool _amandsDetected;
-    
-    // Required by HFX integration, but there's no locally detectable usage so Rider yells at us
-    // ReSharper disable once UnusedMember.Global
+
+    // Read by HollywoodFX
     public static ConfigEntry<float> LensDustIntensity => GraphicsConfig.Bloom.DustIntensity;
 
-    private void Awake()
+    internal static void Debug(string message)
     {
-        Log = Logger;
-        StartCoroutine(DelayedLoad());
+        if (_loggingEnabled.Value)
+            Log.LogInfo(message);
     }
 
-    private IEnumerator DelayedLoad()
+    public override void Load()
     {
-        // We wait for 5 seconds to allow all the 500 shonky mods (incl. this one) an average user installs to load 
-        yield return new WaitForSeconds(5);
-        
-        if (Chainloader.PluginInfos.ContainsKey("com.Amanda.Graphics"))
-        {
-            Log.LogInfo("Amand's Graphics Mod detected, disabling HollywoodGraphics!");
-            _amandsDetected = true;
-        }
-        
-        SetupConfig();
-        
-        // Versioning
-        var key = new ConfigDefinition("99. Internal", "ConfigVersion");
-        var description = new ConfigDescription(
-            "Do not modify.",
-            null,
-            new ConfigurationManagerAttributes { Order = 0, IsAdvanced = true }
-        );
-        
-        // Stub entry that will get whatever value is there without accidentally hiding it by a default
-        var versionConfig = Config.Bind(key, "", description);
+        Log = base.Log;
 
-        if (versionConfig is not { Value: MajorMinorVersion })
+        // The soft dependency above makes it load first
+        _amandsDetected = IL2CPPChainloader.Instance.Plugins.ContainsKey(AmandsGuid);
+        if (_amandsDetected)
+            Log.LogWarning("Amand's Graphics Mod detected, disabling HollywoodGraphics!");
+
+        ResetOldConfig();
+        SetupConfig();
+
+        if (!_amandsDetected)
+        {
+            new LampFlarePatch().Enable();
+            new RaidSettingsPatch().Enable();
+            new RaidStartPatch().Enable();
+            new RaidEndPatch().Enable();
+            new VolumeUpdatePatch().Enable();
+        }
+
+        Log.LogInfo($"HollywoodGraphics {HollywoodGraphicsVersion} loaded");
+    }
+
+    /// <summary>Values tuned for another version's renderer look wrong on this one, so they start over from the defaults.</summary>
+    private void ResetOldConfig()
+    {
+        var key = new ConfigDefinition("99. Internal", "ConfigVersion");
+        var description = new ConfigDescription("Do not modify.", null, new ConfigurationManagerAttributes { Order = 0, IsAdvanced = true });
+        var version = Config.Bind(key, "", description);
+        if (version.Value != MajorMinorVersion)
         {
             Config.Clear();
             File.WriteAllText(Config.ConfigFilePath, "");
             Config.Reload();
-
-            SetupConfig();
-        
             Log.LogInfo($"Configuration reset for version {MajorMinorVersion}.");
         }
         else
         {
-            // We have to remove the stub entry so that we can replace it with the real one below
             Config.Remove(key);
         }
-        
-        versionConfig = Config.Bind(key, MajorMinorVersion, description);
-        versionConfig.Value = MajorMinorVersion;
 
-        // Patches
-        if (!_amandsDetected)
-        {
-            new LampControllerAwakePostfixPatch().Enable();
-            new GraphicsRaidInitPatch().Enable();
-            new GraphicsControllerInitPatch().Enable();
-            new TerrainDetailOverridePatch().Enable();
-        }
-        
-        Log.LogInfo("Initialization finished");
-
-        if (_loggingEnabled.Value)
-        {
-            Log.LogInfo("Logging enabled");
-        }
-        else
-        {
-            Log.LogInfo("Logging disabled");
-            BepInEx.Logging.Logger.Sources.Remove(Log);
-        }
+        Config.Bind(key, MajorMinorVersion, description).Value = MajorMinorVersion;
     }
 
     private static void LoadTemplateDrawer(ConfigEntryBase entry)
     {
         if (_amandsDetected)
         {
-            GUILayout.TextArea("Amand's Graphics mod detected, HollywoodGraphics disabled!");
+            GUILayout.Label("Amand's Graphics mod detected, HollywoodGraphics disabled!");
+            return;
         }
-        else
-        {
-            if (GUILayout.Button("Janky's Special"))
-            {
-                ConfigurationTemplates.SetJanky(entry.ConfigFile);
-            }
-            
-            if (GUILayout.Button("Potato"))
-            {
-                ConfigurationTemplates.SetPotato(entry.ConfigFile);
-            }
 
-            if (GUILayout.Button("Defaults"))
-            {
-                ConfigurationTemplates.SetDefaults(entry.ConfigFile);
-            }            
-        }
+        if (GUILayout.Button("Janky's Special"))
+            ConfigurationTemplates.SetJanky(entry.ConfigFile);
+        if (GUILayout.Button("Potato"))
+            ConfigurationTemplates.SetPotato(entry.ConfigFile);
+        if (GUILayout.Button("Defaults"))
+            ConfigurationTemplates.SetDefaults(entry.ConfigFile);
     }
 
     private void SetupConfig()
     {
-        const string general = "00. General";
-        const string debug = "98. Debug";
-
-        /*
-         * General
-         */
-        Config.Bind(general, "Load Template (RESTART)", "", new ConfigDescription(
-            "Use a preset template for the settings. Requires restarting the game to ensure all the settings take effect.",
+        Config.Bind("00. General", "Load Template", "", new ConfigDescription(
+            "Use a preset template for the settings.",
             null,
             new ConfigurationManagerAttributes { Order = 1, CustomDrawer = LoadTemplateDrawer }
         ));
 
-        /*
-         * Graphics
-         */
-        GraphicsConfig = new GraphicsConfig(Config);
-
-        // Turn everything readonly if Amand's is detected to avoid conflicts
-        if (_amandsDetected)
-        {
-            foreach (var pair in Config)
-            {
-                foreach (var configTag in pair.Value.Description.Tags)
-                {
-                    if (configTag is ConfigurationManagerAttributes configAttrs)
-                    {
-                        configAttrs.ReadOnly = true;
-                    }
-                }
-            }
-        }
-        
-        /*
-         * Deboog
-         */
-        _loggingEnabled = Config.Bind(debug, "Enable Debug Logging (RESTART)", false, new ConfigDescription(
-            "Duh. Requires restarting the game to take effect.",
+        _loggingEnabled = Config.Bind("98. Debug", "Enable Debug Logging", false, new ConfigDescription(
+            "Writes what the mod found in the renderer and what it changed to the BepInEx log.",
             null,
             new ConfigurationManagerAttributes { Order = 1 }
         ));
+
+        GraphicsConfig = new GraphicsConfig(Config);
+
+        // Turn everything readonly if Amand's is detected to avoid conflicts
+        if (!_amandsDetected)
+            return;
+        foreach (var pair in Config)
+            foreach (var tag in pair.Value.Description.Tags)
+                if (tag is ConfigurationManagerAttributes attributes)
+                    attributes.ReadOnly = true;
     }
 }

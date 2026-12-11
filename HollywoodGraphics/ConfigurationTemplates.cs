@@ -1,4 +1,4 @@
-﻿using BepInEx.Configuration;
+using BepInEx.Configuration;
 
 namespace HollywoodGraphics;
 
@@ -25,7 +25,6 @@ public static class ConfigurationTemplates
 
         Plugin.GraphicsConfig.Bloom.UseLensDust.Value = false;
         Plugin.GraphicsConfig.Bloom.UseAnamorphicFlare.Value = false;
-        Plugin.GraphicsConfig.Bloom.UseStarFlare.Value = false;
 
         Plugin.GraphicsConfig.AOIntensity.Value = 0.75f;
         Plugin.GraphicsConfig.AOMultiBounceEnabled.Value = false;
