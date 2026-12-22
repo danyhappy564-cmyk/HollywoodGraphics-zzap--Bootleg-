@@ -29,6 +29,8 @@ A client mod that adjusts the game's **post-processing**: bloom, ambient occlusi
 
 **Current target: SPT 5.0**
 
+On SPT 4.1, use the [previous release (fix1)](https://github.com/danyhappy564-cmyk/HollywoodGraphics-zzap--Bootleg-/releases/tag/fix1). Its source is on the [`4.1` branch](https://github.com/danyhappy564-cmyk/HollywoodGraphics-zzap--Bootleg-/tree/refs/heads/4.1).
+
 Original: [SleepingPills/HollywoodGraphics](https://github.com/SleepingPills/HollywoodGraphics) (MIT). The design and the pictures are entirely the original author's; this fork rewrites the parts that touch the game so that they work with the new renderer.
 
 ## Features

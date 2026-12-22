@@ -29,6 +29,8 @@
 
 **현재 기준 SPT 5.0**
 
+SPT 4.1을 쓰시면 [이전 판(fix1)](https://github.com/danyhappy564-cmyk/HollywoodGraphics-zzap--Bootleg-/releases/tag/fix1)을 받으십시오. 소스는 [`4.1` 브랜치](https://github.com/danyhappy564-cmyk/HollywoodGraphics-zzap--Bootleg-/tree/refs/heads/4.1)에 있습니다.
+
 원작: [SleepingPills/HollywoodGraphics](https://github.com/SleepingPills/HollywoodGraphics) (MIT). 설계와 그림은 전부 원작자의 것이고, 이 포크는 새 렌더러에서 돌아가도록 게임과 닿는 부분을 다시 쓴 것입니다.
 
 ## 기능
